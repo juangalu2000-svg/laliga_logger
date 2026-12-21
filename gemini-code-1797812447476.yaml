@@ -1,0 +1,42 @@
+name: LaLiga Odds Logger
+
+on:
+  # Ejecución manual cuando quieras probarlo desde el botón "Run workflow"
+  workflow_dispatch:
+
+  # Ejecución automática cada 5 minutos en las franjas de partido (horas en UTC):
+  # Hoy lunes 21 dic: de 18:00 a 20:05 UTC (19:00 a 21:05 CET) para Athletic vs Betis
+  schedule:
+    - cron: '*/5 18-20 * * 1'
+    # Fines de semana (sábados y domingos de 12:00 a 20:55 UTC)
+    - cron: '*/5 12-20 * * 6,0'
+
+permissions:
+  contents: write
+
+jobs:
+  log-odds:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Descargar repositorio
+        uses: actions/checkout@v4
+
+      - name: Configurar Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Ejecutar logger_once.py
+        env:
+          ODDS_API_KEY: ${{ secrets.ODDS_API_KEY }}
+        run: python3 logger_once.py
+
+      - name: Guardar cambios en resumen_laliga.csv
+        run: |
+          if [ -f resumen_laliga.csv ]; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add resumen_laliga.csv
+            git diff --cached --quiet || git commit -m "update resumen_laliga.csv [skip ci]"
+            git push
+          fi
