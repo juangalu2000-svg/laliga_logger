@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""LaLiga pre-match odds logger (single-shot mode for GitHub Actions)."""
+"""LaLiga pre-match odds logger with daily favorite filter (schedule.json)."""
 from __future__ import annotations
 import csv
 import json
@@ -11,8 +11,13 @@ from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
 CSV_PATH = Path("resumen_laliga.csv")
+SCHEDULE_PATH = Path("schedule.json")
 ODDS_API_KEY = os.getenv("ODDS_API_KEY", "").strip()
 MAX_FAV = 2.15
+FILTER_MARGIN = 2.25  # Margen diario por si un equipo baja a <= 2.15 antes del KO
+SCAN_INTERVAL_HOURS = 24
+WINDOW_MINS = 120  # Solo capturar en las 2 horas previas al saque inicial
+
 FIELDS = [
     "ts_utc", "mins_to_ko", "market_id", "event_name", "kickoff_utc",
     "runner_name", "back_1_p", "lay_1_p", "pin_odds", "pin_fair_odds"
@@ -45,9 +50,48 @@ def norm_name(s):
     return re.sub(r"\s+", " ", s).strip()
 
 
+def load_schedule():
+    if not SCHEDULE_PATH.exists():
+        return {"last_scan_utc": None, "events": []}
+    try:
+        return json.loads(SCHEDULE_PATH.read_text(encoding="utf-8"))
+    except Exception:
+        return {"last_scan_utc": None, "events": []}
+
+
+def save_schedule(now, events):
+    filtered = []
+    for ev in events:
+        ko = parse_dt(ev.get("commence_time"))
+        if not ko or ko < now:
+            continue
+        books = {b.get("key"): b for b in ev.get("bookmakers", [])}
+        bf_m = {m.get("key"): m for m in books.get("betfair_ex_eu", {}).get("markets", [])}
+        bf_back = {
+            norm_name(o.get("name")): float(o["price"])
+            for o in bf_m.get("h2h", {}).get("outcomes", [])
+            if o.get("price")
+        }
+        has_fav = any(
+            price <= FILTER_MARGIN
+            for name, price in bf_back.items()
+            if name not in {"draw", "empate", "tie"}
+        )
+        if has_fav:
+            filtered.append({
+                "id": ev.get("id"),
+                "event_name": f"{ev.get('home_team', '')} v {ev.get('away_team', '')}",
+                "kickoff_utc": iso(ko),
+            })
+    data = {"last_scan_utc": iso(now), "events": filtered}
+    SCHEDULE_PATH.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
+    print(f"schedule.json actualizado: {len(filtered)} partidos con favorito <= {FILTER_MARGIN}.")
+    return data
+
+
 def fetch_odds():
     if not ODDS_API_KEY:
-        raise RuntimeError("Falta la variable de entorno ODDS_API_KEY (configúrala en GitHub Secrets).")
+        raise RuntimeError("Falta ODDS_API_KEY en GitHub Secrets.")
     url = "https://api.the-odds-api.com/v4/sports/soccer_spain_la_liga/odds"
     params = {
         "apiKey": ODDS_API_KEY,
@@ -55,8 +99,7 @@ def fetch_odds():
         "markets": "h2h,h2h_lay",
         "bookmakers": "pinnacle,betfair_ex_eu"
     }
-    full_url = f"{url}?{urlencode(params)}"
-    req = Request(full_url, headers={"User-Agent": "Mozilla/5.0", "Accept": "application/json"})
+    req = Request(f"{url}?{urlencode(params)}", headers={"User-Agent": "Mozilla/5.0", "Accept": "application/json"})
     with urlopen(req, timeout=25) as r:
         data = json.loads(r.read().decode("utf-8"))
         remaining = r.headers.get("x-requests-remaining", "?")
@@ -75,16 +118,35 @@ def append_rows(rows):
 
 def main():
     now = utcnow()
-    events = fetch_odds()
-    rows = []
+    sched = load_schedule()
+    last_scan = parse_dt(sched.get("last_scan_utc"))
+    need_daily_scan = (last_scan is None) or ((now - last_scan).total_seconds() >= SCAN_INTERVAL_HOURS * 3600)
 
+    # Comprobar localmente si algún partido filtrado está en la ventana de 2 horas
+    in_window = False
+    for ev in sched.get("events", []):
+        ko = parse_dt(ev.get("kickoff_utc"))
+        if ko:
+            mins = (ko - now).total_seconds() / 60.0
+            if 0 <= mins <= WINDOW_MINS:
+                in_window = True
+                break
+
+    if not need_daily_scan and not in_window:
+        print("0 créditos gastados: ni toca escaneo diario ni hay favoritos en ventana de 2 horas.")
+        return
+
+    events = fetch_odds()
+    if need_daily_scan:
+        save_schedule(now, events)
+
+    rows = []
     for ev in events:
         ko = parse_dt(ev.get("commence_time"))
         if not ko:
             continue
         mins_to_ko = (ko - now).total_seconds() / 60.0
-        # Solo pre-partido dentro de las próximas 48 horas
-        if mins_to_ko < 0 or mins_to_ko > 2880:
+        if mins_to_ko < 0 or mins_to_ko > WINDOW_MINS:
             continue
 
         books = {b.get("key"): b for b in ev.get("bookmakers", [])}
@@ -136,7 +198,7 @@ def main():
         append_rows(rows)
         print(f"Guardadas {len(rows)} filas nuevas en {CSV_PATH}.")
     else:
-        print("Ningún favorito <= 2.15 dentro de las próximas 48 horas.")
+        print("Escaneo completado: ningún favorito <= 2.15 dentro de las próximas 2 horas.")
 
 
 if __name__ == "__main__":
