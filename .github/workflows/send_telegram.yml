@@ -1,0 +1,36 @@
+name: Send CSV to Telegram
+
+on:
+  # Permite probarlo manualmente desde el botón "Run workflow"
+  workflow_dispatch:
+
+  # Todos los lunes a las 16:00 UTC (17:00 CET en horario de invierno)
+  schedule:
+    - cron: '0 16 * * 1'
+
+jobs:
+  send-csv:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Descargar repositorio
+        uses: actions/checkout@v4
+
+      - name: Enviar resumen_laliga.csv a Telegram
+        env:
+          BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: |
+          if [ ! -f resumen_laliga.csv ]; then
+            curl -s -X POST "https://api.telegram.org/bot${BOT_TOKEN}/sendMessage" \
+              -d chat_id="${CHAT_ID}" \
+              -d text="Aún no existe resumen_laliga.csv en el repositorio."
+            exit 0
+          fi
+
+          LINES=$(wc -l < resumen_laliga.csv)
+          ROWS=$((LINES > 0 ? LINES - 1 : 0))
+
+          curl -s -X POST "https://api.telegram.org/bot${BOT_TOKEN}/sendDocument" \
+            -F chat_id="${CHAT_ID}" \
+            -F document=@resumen_laliga.csv \
+            -F caption="📊 Resumen semanal LaLiga — ${ROWS} registros capturados."
